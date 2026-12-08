@@ -1,0 +1,26 @@
+app:
+  name: kiwoom-prod
+trading:
+  mode: live
+  buy_enabled: true
+  sell_enabled: true
+strategy:
+  stop_loss_pct: 1
+  take_profit_pct: 1
+broker:
+  adapter: kiwoom
+  environment: production
+  account_key: replace-with-registered-account
+  credentials_env: KIWOOM_PROD_CREDENTIALS
+storage:
+  dsn_env: KIWOOM_DATABASE_URL
+  schema: kiwoom_prod
+telegram:
+  enabled: false
+  mode: full
+  token_env: KIWOOM_PROD_TELEGRAM_TOKEN
+  chat_id_env: KIWOOM_PROD_TELEGRAM_CHAT_ID
+reports:
+  timezone: Asia/Seoul
+  daily: "08:40"
+  evening: "17:00"

@@ -1,0 +1,11 @@
+trading:
+  mode: live
+  buy_enabled: true
+broker:
+  adapter: fixture
+  environment: test
+  account_key: fixture-account
+  credentials_env: KIWOOM_FIXTURE_CREDENTIALS
+storage:
+  dsn_env: KIWOOM_INTEGRATION_DATABASE_URL
+  schema: kiwoom_fixture
