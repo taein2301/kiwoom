@@ -1,5 +1,5 @@
 app:
-  name: kiwoom-prod
+  name: kiwoom
 trading:
   mode: live
   buy_enabled: true
