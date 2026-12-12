@@ -1,3 +1,6 @@
+#[path = "websocket.rs"]
+mod websocket;
+
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{FixedOffset, NaiveDateTime, Timelike, Utc};
@@ -30,6 +33,8 @@ const TICK_CHART: ApiOperation = ApiOperation::new("키움 TR", "ka10079", "주�
 const OPEN_ORDERS: ApiOperation = ApiOperation::new("키움 TR", "ka10075", "미체결 주문 조회");
 const ORDER_FILLS: ApiOperation =
     ApiOperation::new("키움 TR", "kt00009", "계좌별 주문 체결 현황 조회");
+const TODAY_FILLS: ApiOperation =
+    ApiOperation::new("키움 TR", "ka10076", "당일 주문 체결·수수료 조회");
 const BUYING_QUANTITY: ApiOperation =
     ApiOperation::new("키움 TR", "kt00011", "증거금률별 주문 가능 수량 조회");
 const ACCOUNT_BALANCE: ApiOperation =
@@ -228,6 +233,44 @@ impl Kiwoom {
         }
     }
 }
+// ka10076 has no execution ID. Attribute its fee only when one order row
+// accounts for the complete quantity and gross amount verified by kt00009.
+fn matched_fee(
+    pages: &[Value],
+    symbol: &str,
+    number: u64,
+    filled: &BigDecimal,
+    gross: &BigDecimal,
+) -> Result<Option<BrokerAmount>> {
+    let mut matched = None;
+    for page in pages {
+        for row in rows(page, "cntr")? {
+            if string(row, "ord_no")?.parse::<u64>()? == number
+                && stock_code(string(row, "stk_cd")?)? == symbol
+            {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some(row);
+            }
+        }
+    }
+    let Some(row) = matched else { return Ok(None) };
+    if row["ord_stt"] != "체결"
+        || row["stex_tp"] != "1"
+        || decimal(row, "cntr_qty")? != *filled
+        || decimal(row, "cntr_pric")? * filled != *gross
+    {
+        return Ok(None);
+    }
+    let amount = decimal(row, "tdy_trde_cmsn")?;
+    Ok((amount >= 0).then(|| BrokerAmount {
+        amount,
+        currency: "KRW".into(),
+        source: "Kiwoom ka10076 tdy_trde_cmsn".into(),
+    }))
+}
+
 fn stock_code(s: &str) -> Result<&str> {
     let code = if s.len() == 7 {
         s.strip_prefix('A').unwrap_or(s)
@@ -273,6 +316,10 @@ fn parse_book(v: &Value, symbol: &str) -> Result<MarketQuote> {
     })))
 }
 impl Broker for Kiwoom {
+    async fn stream(&self, feed: &trading_runtime::application::realtime::Realtime) -> Result<()> {
+        websocket::run(self, feed).await
+    }
+
     fn order_label(&self, id: &str) -> String {
         match order_parts(id) {
             Ok((_, symbol, _)) => format!("{id} · 종목={}", self.symbol_label(symbol)),
@@ -400,6 +447,8 @@ impl Broker for Kiwoom {
         anyhow::bail!("키움 API는 요청 ID를 이용한 주문 조회를 지원하지 않습니다")
     }
     async fn fetch(&self, id: &str) -> Result<OrderUpdate> {
+        // Leave the order-refresh deadline to the dated execution history.
+        let fee_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let (day, symbol, number) = order_parts(id)?;
         let body = json!({"ord_dt":day,"stk_bond_tp":"1","mrkt_tp":"0","sell_tp":"0","qry_tp":"0","stk_cd":symbol,"fr_ord_no":"","dmst_stex_tp":"KRX"});
         let mut qty = None;
@@ -465,6 +514,23 @@ impl Broker for Kiwoom {
         } else {
             Status::Open
         };
+        let mut fees = None;
+        if filled > 0 && day == kst_day() && tokio::time::Instant::now() < fee_deadline {
+            let body =
+                json!({"qry_tp":"1","sell_tp":"0","stk_cd":symbol,"ord_no":"","stex_tp":"1"});
+            let lookup = async {
+                let pages = self.pages(TODAY_FILLS, ACCOUNT, &body).await?;
+                matched_fee(&pages, symbol, number.parse()?, &filled, &gross)
+            };
+            let deadline = fee_deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+            match tokio::time::timeout_at(deadline, lookup).await {
+                Ok(Ok(amount)) if day == kst_day() => fees = amount,
+                Ok(Err(error)) if error.is::<FatalBrokerError>() => return Err(error),
+                Ok(Err(error)) => log::warn!("{TODAY_FILLS} · {error:#}"),
+                Err(_) => log::warn!("{TODAY_FILLS} · 조회 시간 초과"),
+                _ => (),
+            }
+        }
         let update = OrderUpdate {
             broker_order_id: id.into(),
             status,
@@ -478,7 +544,7 @@ impl Broker for Kiwoom {
                 currency: "KRW".into(),
                 source: "Kiwoom kt00009 executions".into(),
             }),
-            fees: None,
+            fees,
         };
         update.validate(id, &qty)?;
         Ok(update)

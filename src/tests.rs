@@ -2,7 +2,7 @@ use super::*;
 use crate::mock_http::{Reply, server};
 use trading_runtime::application::Broker;
 
-fn adapter(base: String) -> Result<Kiwoom> {
+pub(super) fn adapter(base: String) -> Result<Kiwoom> {
     Ok(Kiwoom {
         base,
         http: Http::new(Duration::ZERO)?,
@@ -177,13 +177,18 @@ async fn domestic_snapshot_follows_continuation_and_checks_the_order_account() -
         endpoint,
         json!({"return_code":0,"acnt_ord_cntr_prst_array":[{"ord_no":"0000024","stk_cd":"A005930","dmst_stex_tp":"KRX","trde_tp":"시장가","ord_qty":"0004","acpt_tp":"접수","cntr_no":"09","cntr_qty":"4","cntr_uv":"70000"}]}),
     );
+    let mut fee = Reply::ok(
+        endpoint,
+        json!({"return_code":0,"cntr":[{"ord_no":"00024","stk_cd":"005930","ord_stt":"체결","stex_tp":"1","cntr_qty":"4","cntr_pric":"70000","tdy_trde_cmsn":"42","tdy_trde_tax":"100"}]}),
+    );
+    fee.contains = &["api-id: ka10076", r#""ord_no":"""#, r#""stex_tp":"1""#];
     let mut tick = Reply::ok(
         "POST /api/dostk/chart",
         json!({"return_code":0,"stk_cd":"005930","stk_tic_chart_qry":[{"cur_prc":"-101","cntr_tm":"20261208100000"}]}),
     );
     tick.contains = &["api-id: ka10079", r#""tic_scope":"1""#];
     let (base, peer) = server(vec![
-        token, account, first, second, open, tick, post, detail,
+        token, account, first, second, open, tick, post, detail, fee,
     ]);
     let broker = adapter(base)?;
     broker.account_identity().await?;
@@ -210,7 +215,9 @@ async fn domestic_snapshot_follows_continuation_and_checks_the_order_account() -
     let SubmitOutcome::Accepted(id) = broker.submit(&order).await? else {
         panic!("market order was not accepted")
     };
-    assert_eq!(broker.fetch(&id).await?.status, Status::Filled);
+    let update = broker.fetch(&id).await?;
+    assert_eq!(update.status, Status::Filled);
+    assert_eq!(update.fees.unwrap().amount, 42);
     peer.join().unwrap();
     Ok(())
 }
@@ -341,5 +348,36 @@ async fn startup_assets_use_summary_and_full_margin_buying_power() -> Result<()>
     assert_eq!(assets.positions, Some(1200.into()));
     assert_eq!(assets.buying_power, Some(3000.into()));
     peer.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn fees_require_one_matching_order_covering_the_verified_fills() -> Result<()> {
+    let row = json!({"ord_no":"00024","stk_cd":"005930","ord_stt":"체결","stex_tp":"1","cntr_qty":"4","cntr_pric":"70000","tdy_trde_cmsn":"0","tdy_trde_tax":"100"});
+    let fee = |rows: Vec<Value>| {
+        matched_fee(
+            &[json!({"cntr":rows})],
+            "005930",
+            24,
+            &4.into(),
+            &280000.into(),
+        )
+    };
+    assert_eq!(fee(vec![row.clone()])?.unwrap().amount, 0);
+    assert!(fee(vec![row.clone(), row.clone()])?.is_none());
+    for (field, value) in [
+        ("ord_no", "25"),
+        ("stk_cd", "000660"),
+        ("stex_tp", "2"),
+        ("cntr_qty", "2"),
+        ("cntr_pric", "90000"),
+    ] {
+        let mut other = row.clone();
+        other[field] = json!(value);
+        assert!(fee(vec![other])?.is_none(), "{field}");
+    }
+    let mut absent = row;
+    absent.as_object_mut().unwrap().remove("tdy_trde_cmsn");
+    assert!(fee(vec![absent]).is_err());
     Ok(())
 }
